@@ -663,12 +663,13 @@ class ScheduledTaskRepository:
                 if not can_project(row, occurrence):
                     await session.commit()
                     return True
-            if protect_terminal and (row.status in TERMINAL_TASK_STATUSES or (occurrence is not None and occurrence.status in TERMINAL_RUN_STATUSES)):
-                # A fast-failing run can reach handle_run_completion (which
-                # finalizes a `once` task) before this launch-path write
-                # commits. Cron parents stay enabled even after completion,
-                # so also protect the terminal occurrence's status/error.
-                pass
+            terminal_occurrence = occurrence is not None and occurrence.status in TERMINAL_RUN_STATUSES
+            if protect_terminal and (row.status in TERMINAL_TASK_STATUSES or terminal_occurrence):
+                # Completion owns the status and error even for recurring tasks
+                # that stay enabled. Once it has recorded this run, an edit can
+                # move the next run without advancing the occurrence sequence.
+                if terminal_occurrence and last_run_id is not None and row.last_run_id == last_run_id:
+                    next_run_at = row.next_run_at
             else:
                 # A trial on a task the host paused keeps its pause reason.
                 keep_pause_marker = occurrence is not None and occurrence.trigger == "manual" and row.status == "paused" and status == "paused" and is_host_pause_marker(row.last_error)

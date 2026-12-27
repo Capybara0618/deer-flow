@@ -26,6 +26,7 @@ from deerflow.persistence.scheduled_task_runs import ScheduledTaskRunRepository
 from deerflow.persistence.scheduled_task_runs.finalization import AGENT_STOP_LAST_ERROR_PREFIX
 from deerflow.persistence.scheduled_tasks import ScheduledTaskRepository
 from deerflow.persistence.scheduled_tasks.model import ScheduledTaskRow
+from deerflow.runtime import RunStatus
 
 
 @pytest.fixture(autouse=True)
@@ -2014,6 +2015,43 @@ async def test_value_rules_are_coded_errors(http, extra, code, params):
     detail = coded(await http.client.post("/api/scheduled-tasks", json={**_CREATE, **extra}), 422, code)
     assert detail.get("params") == params
     assert await http.repo.list_by_user(OWNER) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("schedule_type", ["once", "interval"])
+async def test_schedule_edit_after_completion_survives_late_launch(http, fixed_schedule_clock, set_launch_db_time, monkeypatch, schedule_type):
+    now = scheduled_tasks.datetime.now(UTC)
+    set_launch_db_time(now)
+    once = schedule_type == "once"
+    original = {"run_at": now.isoformat()} if once else {"every_seconds": 3600}
+    later = now + timedelta(hours=6)
+    edited = {"run_at": later.isoformat()} if once else {"every_seconds": 21600}
+    await _seed(http.repo, schedule_type=schedule_type, schedule_spec=original, next_run_at=now)
+    url = "/api/scheduled-tasks/task-l"
+    service = http.app.state.scheduled_task_service
+    launch = service._launch_run
+    edits = []
+
+    async def finish_and_edit_before_launch_returns(**kwargs):
+        result = await launch(**kwargs)
+        await service.handle_run_completion(SimpleNamespace(run_id=result["run_id"], metadata=kwargs["metadata"], user_id=OWNER, status=RunStatus.success))
+        edits.append(await http.client.patch(url, json={"schedule_spec": edited}))
+        return result
+
+    with monkeypatch.context() as race:
+        race.setattr(service, "_launch_run", finish_and_edit_before_launch_returns)
+        await service.run_once(now=now)
+
+    (saved,) = edits
+    assert saved.status_code == 200, saved.text
+    assert _when(saved.json()) == later
+    stored = (await http.client.get(url)).json()
+    assert stored["status"] == "enabled"
+    assert stored["run_count"] == 1
+    assert stored["next_run_at"] == saved.json()["next_run_at"]
+    assert not await http.repo.claim_due_tasks(now=now + timedelta(hours=1), lease_owner="worker", lease_seconds=60, limit=1)
+    claimed = await http.repo.claim_due_tasks(now=later, lease_owner="worker", lease_seconds=60, limit=1)
+    assert [row["id"] for row in claimed] == ["task-l"]
 
 
 @pytest.mark.asyncio
